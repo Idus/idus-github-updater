@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ─────────────────────────────────────────────────────────────────────────────
-#  Idus GitHub Updater  ·  v1.5.3  ·  build 2026-11-19
+#  Idus GitHub Updater  ·  v1.6  ·  build 2026-12-11
 #  (bump APP_VERSION + BUILD below and this line together on every update)
 # ─────────────────────────────────────────────────────────────────────────────
 """
@@ -41,6 +41,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -56,8 +57,8 @@ from pathlib import Path
 APP_NAME = "Idus GitHub Updater"
 APP_SLUG = "idus-github-updater"
 APP_ID = "se.wolfpack.idusgithubupdater"
-APP_VERSION = "1.5.3"
-BUILD = "2026-11-19"  # keep in sync with the header comment at the top of this file
+APP_VERSION = "1.6"
+BUILD = "2026-12-11"  # keep in sync with the header comment at the top of this file
 REPO_URL = "https://github.com/Idus/idus-github-updater"
 KOFI_URL = "https://ko-fi.com/N4N2QZHKK"
 
@@ -128,6 +129,33 @@ REPO_DEFAULTS = {"channel": "stable", "pinned": "", "format": "pacman", "archive
 
 def is_idus(entry) -> bool:
     return entry["repo"].split("/")[0].lower() == "idus"
+
+
+# Flatpak apps (e.g. GameGlass) can be added by hand as "flatpak:<app id>". They are kept in the
+# list as "flatpak/<app id>"; checking and updating goes through flatpak itself — no GitHub, no
+# archive, no channel or format.
+FLATPAK_KEY = "flatpak/"
+
+
+def is_flatpak(entry) -> bool:
+    return entry["repo"].lower().startswith(FLATPAK_KEY)
+
+
+def flatpak_id(entry) -> str:
+    return entry["repo"].split("/", 1)[1]
+
+
+def parse_flatpak(text: str):
+    """'flatpak:gg.gameglass.hub', 'flatpak gg.gameglass.hub' or 'flatpak update gg.gameglass.hub'
+    → 'gg.gameglass.hub', or a bare app id that is an installed Flatpak. Else None."""
+    t = (text or "").strip()
+    m = re.fullmatch(r"(?:flatpak(?:\s+(?:update|install))?[\s:]+)?([A-Za-z][\w-]*(?:\.[\w-]+){2,})", t)
+    if not m:
+        return None
+    app_id = m.group(1)
+    if t.lower().startswith("flatpak") or app_id in {a for a, _i in flatpak_apps()}:
+        return app_id
+    return None
 
 DEFAULT_SETTINGS = {
     "archive_dir": "~/GitHub-archive",
@@ -241,6 +269,9 @@ def load_settings() -> dict:
                 r["name"] = preset["name"]
         if r["channel"] not in CHANNELS:
             r["channel"] = "stable"
+        if is_flatpak(r):
+            r["format"], r["channel"], r["archive"] = "flatpak", "stable", False
+            continue
         if r["format"] not in FORMATS or (r["format"] == "idus") != is_idus(r):
             r["format"] = "idus" if is_idus(r) else "pacman"
     if not s.get("custom_order"):
@@ -602,6 +633,8 @@ def get_releases(entry, offline=False):
     Raises Offline on a network failure when nothing else is known, so callers can stop
     trying the network for the remaining repositories."""
     repo = entry["repo"]
+    if is_flatpak(entry):
+        return [], "none", ""
     problem = ""
     if not offline:
         try:
@@ -627,6 +660,8 @@ def get_releases(entry, offline=False):
 
 def known_releases(entry) -> list:
     """Cached release list, else what the archive knows (works fully offline)."""
+    if is_flatpak(entry):
+        return []
     cache = ST["releases"].get(entry["repo"].lower())
     rels = list(cache["list"]) if cache and cache.get("list") else []
     tags = {r["tag"] for r in rels}
@@ -1095,14 +1130,57 @@ def running_pids(exe_paths=(), appimage=None, script=None) -> list:
     return pids
 
 
-def is_running(rec) -> bool:
+def app_pids(rec) -> list:
     if not rec:
-        return False
+        return []
     if rec.get("format") == "appimage":
-        return bool(running_pids(appimage=rec.get("path")))
+        return running_pids(appimage=rec.get("path"))
     if rec.get("format") == "idus":
-        return bool(running_pids(script=rec.get("script")))
-    return bool(running_pids(exe_paths=rec.get("binaries") or []))
+        return running_pids(script=rec.get("script"))
+    return running_pids(exe_paths=rec.get("binaries") or [])
+
+
+def is_running(rec) -> bool:
+    return bool(app_pids(rec))
+
+
+def close_app(entry, log, wait=10) -> bool:
+    """Ask a running app to quit (SIGTERM, like closing its window). Whatever is still there after
+    `wait` seconds is stopped hard (SIGKILL). → True when nothing of it runs any more."""
+    rec = ST["installed"].get(entry["repo"].lower())
+    if is_idus(entry) and entry["repo"].split("/")[1] == APP_SLUG:
+        log(f"· {entry['name']} is this app — it updates itself without closing")
+        return False
+    pids = [p for p in app_pids(rec) if p != os.getpid()]
+    if not pids:
+        log(f"· {entry['name']} is not running")
+        return True
+    log(f"⏹ closing {entry['name']} ({len(pids)} process{'es' if len(pids) > 1 else ''})")
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            log(f"❌ not allowed to close process {pid}")
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if not app_pids(rec):
+            log(f"✅ {entry['name']} closed")
+            return True
+        time.sleep(0.3)
+    left = app_pids(rec)
+    for pid in left:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    time.sleep(0.5)
+    if app_pids(rec):
+        log(f"❌ {entry['name']} is still running — close it yourself")
+        return False
+    log(f"✅ {entry['name']} stopped (it did not quit within {wait} s, so it was forced)")
+    return True
 
 
 # OpenDeck's plugin folders: the native package first, then the Flatpak (same order as the plugins' installers)
@@ -1683,7 +1761,122 @@ def compute_target(entry, rels: list):
     return None, note
 
 
+# ---------------------------------------------------------------- Flatpak entries
+def _flatpak(args, timeout=120):
+    return subprocess.run(["flatpak", *args], capture_output=True, text=True, timeout=timeout,
+                          env=dict(os.environ, LC_ALL="C"))
+
+
+def flatpak_installed(app_id: str):
+    """→ {version, installation, origin, name} of an installed Flatpak app, or None."""
+    if not shutil.which("flatpak"):
+        return None
+    try:
+        out = _flatpak(["list", "--app", "--columns=application,version,installation,origin,name"], 30).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        cols = line.split("\t")
+        if cols and cols[0] == app_id:
+            cols += [""] * 5
+            return {"version": cols[1] or "", "installation": cols[2] or "", "origin": cols[3] or "",
+                    "name": cols[4] or ""}
+    return None
+
+
+def flatpak_check(entries, log) -> int:
+    """Ask flatpak which of these apps have an update (one call for all). → how many were checked."""
+    if not entries:
+        return 0
+    if not shutil.which("flatpak"):
+        log("⚠️ flatpak is not installed — Flatpak entries cannot be checked")
+        return 0
+    try:
+        r = _flatpak(["remote-ls", "--updates", "--app", "--columns=application,version"])
+    except Exception as e:
+        log(f"⚠️ flatpak: {e}")
+        return 0
+    if r.returncode != 0:
+        log(f"⚠️ flatpak remote-ls: {(r.stderr.strip().splitlines() or ['failed'])[-1]}")
+        return 0
+    ups = {}
+    for line in r.stdout.splitlines():
+        cols = line.split("\t")
+        if cols and cols[0]:
+            ups[cols[0]] = (cols[1] if len(cols) > 1 else "").strip()
+    with _lock:
+        fp = ST.setdefault("flatpak", {})
+        for e in entries:
+            app = flatpak_id(e)
+            fp[app] = {"update": app in ups, "latest": ups.get(app, ""), "checked": time.time()}
+    return len(entries)
+
+
+def flatpak_icon(app_id: str):
+    """The app's own icon from the Flatpak exports (biggest PNG), or None."""
+    best = None
+    for root in (Path.home() / ".local/share/flatpak/exports/share/icons/hicolor",
+                 Path("/var/lib/flatpak/exports/share/icons/hicolor")):
+        for f in root.glob(f"*/apps/{app_id}.png") if root.is_dir() else []:
+            m = re.match(r"(\d+)x", f.parent.parent.name)
+            size = int(m.group(1)) if m else 0
+            if best is None or size > best[0]:
+                best = (size, f)
+    return str(best[1]) if best else None
+
+
+def flatpak_status(entry) -> dict:
+    app = flatpak_id(entry)
+    inst = flatpak_installed(app)
+    known = ST.get("flatpak", {}).get(app, {})
+    version = (inst["version"] or "installed") if inst else None
+    update = bool(inst and known.get("update"))
+    target = {"tag": known.get("latest") or "new build", "pre": False} if update else None
+    if not shutil.which("flatpak"):
+        note = "flatpak is not installed"
+    elif not inst:
+        note = f"not installed — install it with Flatpak first (flatpak install {app})"
+    elif not known:
+        note = "press Check for updates"
+    else:
+        note = ""
+    where = f" ({inst['installation']})" if inst and inst.get("installation") else ""
+    return {"installed": version, "rec": None, "target": target, "update": update, "note": note, "hint": "",
+            "external": [], "archived": [], "archive_size": 0, "running": False, "fmt_switch": False,
+            "releases": [], "archive_only": False,
+            "about": entry.get("about") or f"Flatpak {app}{where} — updated with flatpak update"}
+
+
+def flatpak_update(entry, log) -> bool:
+    app = flatpak_id(entry)
+    inst = flatpak_installed(app)
+    if not inst:
+        log(f"❌ {entry['name']}: {app} is not installed as a Flatpak")
+        return False
+    scope = ["--user"] if inst.get("installation") == "user" else (["--system"] if inst.get("installation") == "system" else [])
+    log(f"▶ {entry['name']}: flatpak update {app}")
+    try:
+        r = _flatpak(["update", "-y", "--noninteractive", *scope, app], timeout=1800)
+    except Exception as e:
+        log(f"❌ {entry['name']}: {e}")
+        return False
+    for line in (r.stdout + r.stderr).strip().splitlines()[-4:]:
+        if line.strip():
+            log(f"   {line.strip()}")
+    if r.returncode != 0:
+        log(f"❌ {entry['name']}: flatpak update failed")
+        return False
+    with _lock:
+        ST.setdefault("flatpak", {})[app] = {"update": False, "latest": "", "checked": time.time()}
+    save_state()
+    now = flatpak_installed(app)
+    log(f"✅ {entry['name']} {now['version'] if now and now['version'] else 'updated'}")
+    return True
+
+
 def repo_status(entry, pacq) -> dict:
+    if is_flatpak(entry):
+        return flatpak_status(entry)
     rels = known_releases(entry)
     rec = installed_record(entry, pacq)
     target, note = compute_target(entry, rels)
@@ -1710,7 +1903,7 @@ def prepare(entry, release, log, offline=False) -> dict:
     rec = installed_record(entry, None)
     self_update = is_idus(entry) and entry["repo"].split("/")[1] == APP_SLUG
     if is_running(rec) and not self_update:
-        raise InstallError(f"{entry['name']} is running — close it first")
+        raise InstallError(f"{entry['name']} is running — close it first (⋯ › Close the app)")
     if cls == "installer":
         if not is_idus(entry):
             raise InstallError("the Idus installer format is only for Idus's own apps")
@@ -1804,6 +1997,8 @@ def run_idus_installer(prep, log) -> dict:
 
 
 def act_install(entry, log, tag=None, offline=False, pin=False) -> bool:
+    if is_flatpak(entry):
+        return flatpak_update(entry, log)
     if entry.get("archive_only"):
         log(f"· {entry['name']}: archive only here — {entry.get('about') or 'install it on its own machine'}")
         return False
@@ -1848,12 +2043,16 @@ def act_update_all(log, offline=False, check_first=False) -> int:
         offline = act_check(log, offline)["offline"]
     pacq = pacman_query()
     preps = []
+    flat_done = 0
     for e in (e for e in CFG["repos"] if not e.get("hidden")):
         s = repo_status(e, pacq)
         if not (s["update"] and s["target"]):
             continue
+        if is_flatpak(e):
+            flat_done += flatpak_update(e, log)
+            continue
         if s["running"]:
-            log(f"⏸ {e['name']} is running — skipped (close it and try again)")
+            log(f"⏸ {e['name']} is running — skipped (press its Update to close it and update)")
             continue
         log(f"▶ {e['name']}: {s['installed']} → {s['target']['tag']}")
         try:
@@ -1861,21 +2060,25 @@ def act_update_all(log, offline=False, check_first=False) -> int:
         except (InstallError, NetError) as ex:
             log(f"❌ {e['name']}: {ex}")
     if not preps:
-        log("✅ nothing to update")
-        return 0
+        if not flat_done:
+            log("✅ nothing to update")
+        return flat_done
     n = commit(preps, log)
     log(f"✅ {n} of {len(preps)} updated")
-    return n
+    return n + flat_done
 
 
 def act_uninstall(entry, log) -> bool:
+    if is_flatpak(entry):
+        log(f"· {entry['name']} is a Flatpak — remove it with: flatpak uninstall {flatpak_id(entry)}")
+        return False
     key = entry["repo"].lower()
     rec = installed_record(entry, pacman_query())
     if not rec:
         log(f"· {entry['name']} isn't installed by {APP_NAME}")
         return False
     if is_running(rec):
-        log(f"❌ {entry['name']} is running — close it first")
+        log(f"❌ {entry['name']} is running — close it first (⋯ › Close the app)")
         return False
     try:
         _remove_record_files(rec, log)
@@ -1893,7 +2096,12 @@ def act_check(log, offline=False, only=None) -> dict:
     entries = only if only is not None else [e for e in CFG["repos"] if not e.get("hidden")]
     live = 0
     rel_map = {}
+    flat = [e for e in entries if is_flatpak(e)]
+    if flat and not offline:
+        live += flatpak_check(flat, log)
     for e in entries:
+        if is_flatpak(e):
+            continue
         try:
             rels, src, problem = get_releases(e, offline)
         except Offline as ex:
@@ -1921,7 +2129,7 @@ def act_check(log, offline=False, only=None) -> dict:
             updates.append((e, s))
             log(f"⬆️ {e['name']}: {s['installed']} → {s['target']['tag']}")
     if live:
-        log(f"🔍 checked {live} repositories · {len(updates)} update(s) available")
+        log(f"🔍 checked {live} {'entries' if flat else 'repositories'} · {len(updates)} update(s) available")
     if CFG.get("sync_after_check") and not offline and any(e.get("archive") for e in entries):
         act_sync(log, rel_map)
     return {"live": live, "offline": offline, "updates": updates, "rel_map": rel_map}
@@ -1944,10 +2152,31 @@ def act_sync(log, rel_map=None, offline=False):
     return new, pruned
 
 
+def act_add_flatpak(app_id: str, log, name=None):
+    key = FLATPAK_KEY + app_id
+    if any(r["repo"].lower() == key.lower() for r in CFG["repos"]):
+        log(f"· {app_id} is already in the list")
+        return None
+    inst = flatpak_installed(app_id)
+    entry = dict(REPO_DEFAULTS)
+    entry.update({"repo": key, "name": name or (inst or {}).get("name") or app_id, "format": "flatpak",
+                  "group": "Flatpak"})
+    place_entry(CFG["repos"], entry, CFG.get("custom_order"))
+    save_settings()
+    log(f"➕ added Flatpak {app_id}" + ("" if inst else " — not installed yet (install it with Flatpak first)"))
+    flatpak_check([entry], log)
+    save_state()
+    return entry
+
+
 def act_add(text: str, log, name=None, fmt=None, channel=None, archive=False):
+    app_id = parse_flatpak(text)
+    if app_id:
+        return act_add_flatpak(app_id, log, name)
     repo = parse_repo(text)
     if not repo:
-        log(f"❌ '{text}' is not a GitHub repository (use owner/repo or a github.com link)")
+        log(f"❌ '{text}' is not a GitHub repository (use owner/repo or a github.com link) "
+            "or a Flatpak (flatpak:app.id)")
         return None
     if any(r["repo"].lower() == repo.lower() for r in CFG["repos"]):
         log(f"· {repo} is already in the list")
@@ -2031,7 +2260,8 @@ def print_table(log=print):
         ch = e["channel"] + (f" {e['pinned']}" if e["channel"] == "pinned" and e.get("pinned") else "")
         arch = (f"{len(s['archived'])} · {human(s['archive_size'])}" if s["archived"]
                 else ("on" if e.get("archive") else "off"))
-        rows.append((e["name"], inst, avail, ch, FORMAT_LABELS[FORMATS.index(e["format"])], arch))
+        fmt = "Flatpak" if is_flatpak(e) else FORMAT_LABELS[FORMATS.index(e["format"])]
+        rows.append((e["name"], inst, avail, "—" if is_flatpak(e) else ch, fmt, "—" if is_flatpak(e) else arch))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
         log("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
@@ -2049,7 +2279,8 @@ def cli():
     ap.add_argument("--format", choices=FORMATS, help="with --install/--add: pacman or appimage (saved)")
     ap.add_argument("--pin", action="store_true", help="with --install: pin the app to that version")
     ap.add_argument("--uninstall", metavar="REPO")
-    ap.add_argument("--add", metavar="OWNER/REPO", help="add a repository (a github.com link works too)")
+    ap.add_argument("--add", metavar="OWNER/REPO", help="add a repository (a github.com link works too) "
+                    "or a Flatpak app: flatpak:app.id")
     ap.add_argument("--name", help="with --add: display name")
     ap.add_argument("--remove", metavar="REPO", help="remove a repository from the list")
     ap.add_argument("--move", nargs=2, metavar=("REPO", "WHERE"),
@@ -2058,12 +2289,13 @@ def cli():
                     help="back to the default order (Idus apps, Craft App Suite, then your own)")
     ap.add_argument("--remove-other", metavar="REPO",
                     help="remove copies of an app installed some other way (Flatpak, AUR, loose AppImage)")
+    ap.add_argument("--close", metavar="REPO", help="close a running app (asks it to quit, forces it after 10 s)")
     ap.add_argument("--offline", action="store_true", help="use cache + archive only")
     ap.add_argument("--notify", action="store_true", help="desktop notification with the result")
     ap.add_argument("-V", "--version", action="version", version=f"{APP_NAME} v{APP_VERSION} · {BUILD}")
     a = ap.parse_args()
     if not any([a.check, a.list, a.sync, a.update_all, a.install, a.uninstall, a.add, a.remove,
-                a.remove_other, a.move, a.reset_order]):
+                a.remove_other, a.move, a.reset_order, a.close]):
         return False
     lines = []
     migrate_archive(print)
@@ -2103,6 +2335,8 @@ def cli():
             j = move_entry(e["repo"].lower(), where, after)
             log(f"↕ {e['name']} is number {j + 1 if j is not None else '?'} in the list")
             print_table(log)
+    if a.close and (e := need(a.close)):
+        summary = f"{e['name']}: " + ("not running" if close_app(e, log) else "still running")
     if a.remove_other and (e := need(a.remove_other)):
         n = act_remove_other(e, log)
         summary = f"{e['name']}: removed {n} other install(s)"
@@ -2178,7 +2412,7 @@ def gui():
         MENU = [("notes", "📝  Release notes"), ("versions", "🕘  Install another version…"),
                 ("github", "🌐  Open on GitHub"), ("folder", "📂  Open archive folder"),
                 ("purge", "🧹  Delete archived files…"), ("other", "♻️  Remove the other install…"),
-                ("uninstall", "🗑  Uninstall…"),
+                ("uninstall", "🗑  Uninstall…"), ("close", "🛑  Close the app…"),
                 ("top", "⏫  Move to top"), ("bottom", "⏬  Move to bottom"),
                 ("hide", "🙈  Hide"), ("remove", "✖  Remove from list…")]
 
@@ -2217,15 +2451,19 @@ def gui():
             box.append(l1)
 
             l2 = Gtk.Box(orientation=H, spacing=sc(8))
-            l2.append(label("Channel", "field", valign=Gtk.Align.CENTER))
+            chan_lbl = label("Channel", "field", valign=Gtk.Align.CENTER)
+            l2.append(chan_lbl)
             self.chan_dd = Gtk.DropDown.new_from_strings(CHANNEL_LABELS)
             self.chan_dd.set_tooltip_text("Stable — releases not marked as pre-release\n"
                                           "Latest — the newest release, incl. alpha / beta / rc\n"
                                           "Pinned — stay on one version (⋯ › Install another version)")
             l2.append(self.chan_dd)
-            l2.append(label("Format", "field", valign=Gtk.Align.CENTER))
-            self.formats = ["idus"] if is_idus(entry) else ["pacman", "appimage"]
-            self.fmt_dd = Gtk.DropDown.new_from_strings([FORMAT_LABELS[FORMATS.index(f)] for f in self.formats])
+            fmt_lbl = label("Format", "field", valign=Gtk.Align.CENTER)
+            l2.append(fmt_lbl)
+            self.formats = (["flatpak"] if is_flatpak(entry) else
+                            ["idus"] if is_idus(entry) else ["pacman", "appimage"])
+            self.fmt_dd = Gtk.DropDown.new_from_strings(["Flatpak"] if is_flatpak(entry) else
+                                                        [FORMAT_LABELS[FORMATS.index(f)] for f in self.formats])
             self.fmt_dd.set_sensitive(len(self.formats) > 1)
             self.fmt_dd.set_tooltip_text(
                 "Idus installer — downloads the release files, checks them and runs install-<app>.sh as you"
@@ -2236,7 +2474,8 @@ def gui():
             self.arch_chk = Gtk.CheckButton(label="Archive", valign=Gtk.Align.CENTER)
             self.arch_chk.set_tooltip_text("Keep the last versions of this app in the offline archive")
             l2.append(self.arch_chk)
-            l2.append(label("Keep", "field", valign=Gtk.Align.CENTER))
+            keep_lbl = label("Keep", "field", valign=Gtk.Align.CENTER)
+            l2.append(keep_lbl)
             self.keep_spin = Gtk.SpinButton.new_with_range(1, 50, 1)
             self.keep_spin.set_valign(Gtk.Align.CENTER)
             self.keep_spin.set_tooltip_text("How many versions to keep in the archive "
@@ -2261,6 +2500,9 @@ def gui():
             self.menu_btn.set_popover(pop)
             l2.append(self.menu_btn)
             box.append(l2)
+            if is_flatpak(entry):  # flatpak itself picks version and format; there is no archive
+                for w in (chan_lbl, self.chan_dd, fmt_lbl, self.fmt_dd, self.arch_chk, keep_lbl, self.keep_spin):
+                    w.set_visible(False)
 
             self.note_lbl = label("", "note", wrap=True, visible=False)
             box.append(self.note_lbl)
@@ -2396,7 +2638,14 @@ def gui():
             self._changed()
 
         def on_action(self):
-            self.win.run_job(lambda log: act_install(self.entry, log))
+            e, s = self.entry, self.status or {}
+            if s.get("running") and not is_flatpak(e):
+                self.win.confirm(f"{e['name']} is running.\n\nClose it and update?\n"
+                                 "Save your work in it first — unsaved changes are lost.",
+                                 lambda: self.win.run_job(lambda log: close_app(e, log) and act_install(e, log)),
+                                 "Close and update")
+                return
+            self.win.run_job(lambda log: act_install(e, log))
 
         def on_menu(self, key):
             e, w = self.entry, self.win
@@ -2428,6 +2677,10 @@ def gui():
                          if is_idus(e) else "")
                 w.confirm(f"Uninstall {e['name']}?\n\nThe offline archive is kept.{extra}",
                           lambda: w.run_job(lambda log: act_uninstall(e, log)), "Uninstall")
+            elif key == "close":
+                w.confirm(f"Close {e['name']}?\n\nIt is asked to quit, like closing its window; "
+                          "after 10 seconds it is forced.\nSave your work in it first.",
+                          lambda: w.run_job(lambda log: close_app(e, log)), "Close")
             elif key in ("top", "bottom"):
                 w.move_repo(self.key, key)
             elif key == "hide":
@@ -2448,15 +2701,18 @@ def gui():
             e = self.entry
             esc = GLib.markup_escape_text
             rest = (f" · {e['group']}" if e.get("group") else "") + (" · hidden" if e.get("hidden") else "")
-            self.sub_lbl.set_markup(f'<a href="https://github.com/{esc(e["repo"])}" title="Open on GitHub">'
-                                    f'{esc(e["repo"])}</a>{esc(rest)}')
+            if is_flatpak(e):
+                self.sub_lbl.set_markup(esc(f"Flatpak · {flatpak_id(e)}{rest}"))
+            else:
+                self.sub_lbl.set_markup(f'<a href="https://github.com/{esc(e["repo"])}" title="Open on GitHub">'
+                                        f'{esc(e["repo"])}</a>{esc(rest)}')
             for c in ("ok", "warn", "crit", "muted"):
                 self.state_lbl.remove_css_class(c)
             self.act_btn.remove_css_class("primary")
             tgt = s["target"]["tag"] if s["target"] else None
             btn = None
             if s["installed"] and s["update"]:
-                extra = f"  ({FORMAT_LABELS[FORMATS.index(e['format'])]})" if s["fmt_switch"] else ""
+                extra = f"  ({FORMAT_LABELS[FORMATS.index(e['format'])]})" if s["fmt_switch"] and not is_flatpak(e) else ""
                 txt, cls = f"{s['installed']}  →  {tgt}{extra}", "warn"
                 btn = "Switch" if (e["channel"] == "pinned" or s["fmt_switch"]) else "Update"
                 self.act_btn.add_css_class("primary")
@@ -2481,7 +2737,8 @@ def gui():
             if s.get("about"):
                 notes.append(s["about"])
             if s["running"]:
-                notes.append("▶ running")
+                notes.append("▶ running  (⋯ › Close the app — or Update closes it for you)" if s["update"]
+                             else "▶ running")
             if s["external"]:
                 what = ", ".join(it["label"] for it in s["external"])
                 notes.append(("⚠ two copies — also installed as " if s["installed"] else
@@ -2499,6 +2756,11 @@ def gui():
             self.mi["purge"].set_sensitive(bool(n) and not self.win.busy)
             self.mi["other"].set_sensitive(any(it["kind"] != "dir" for it in s["external"]) and not self.win.busy)
             self.mi["uninstall"].set_sensitive(bool(s["installed"]) and not self.win.busy)
+            self.mi["close"].set_sensitive(bool(s["running"]) and not self.win.busy
+                                           and not (is_idus(e) and e["repo"].split("/")[1] == APP_SLUG))
+            if is_flatpak(e):
+                for k in ("notes", "versions", "github", "folder", "purge", "other", "uninstall", "close"):
+                    self.mi[k].set_sensitive(False)
             self.mi["hide"].set_label("👁  Show again" if e.get("hidden") else "🙈  Hide")
             self.mi["hide"].get_child().set_xalign(0)
 
@@ -2849,6 +3111,11 @@ def gui():
             def work():
                 for r in rows:
                     e = r.entry
+                    if is_flatpak(e) and not e.get("icon"):
+                        local = flatpak_icon(flatpak_id(e))
+                        if local:
+                            GLib.idle_add(r.set_icon, local)
+                        continue
                     url = e.get("icon") or f"https://github.com/{e['repo'].split('/')[0]}.png?size=64"
                     # one file per repo AND icon address (a new address = a new icon at once);
                     # refreshed daily, so a changed picture shows up the next day
@@ -2979,9 +3246,11 @@ def gui():
         def show_add(self):
             d, box = self._dialog("Add a repository", 560)
             box.append(label("Any public GitHub repository that publishes Linux builds as releases "
-                             "(an AppImage, a tarball or a .pkg.tar.zst).", "dlg-help", wrap=True))
+                             "(an AppImage, a tarball or a .pkg.tar.zst).\n"
+                             "A Flatpak app works too: flatpak:app.id (e.g. flatpak:gg.gameglass.hub) — "
+                             "flatpak itself checks and updates it.", "dlg-help", wrap=True))
             g = Gtk.Grid(column_spacing=sc(10), row_spacing=sc(8))
-            repo_e = Gtk.Entry(hexpand=True, placeholder_text="owner/repo  or  https://github.com/owner/repo")
+            repo_e = Gtk.Entry(hexpand=True, placeholder_text="owner/repo  ·  github.com link  ·  flatpak:app.id")
             name_e = Gtk.Entry(placeholder_text="optional — defaults to the repository name")
             fmt_d = Gtk.DropDown.new_from_strings(FORMAT_LABELS[:2])
             ch_d = Gtk.DropDown.new_from_strings(CHANNEL_LABELS[:2])
@@ -2997,8 +3266,14 @@ def gui():
 
             def add():
                 text = repo_e.get_text()
+                if parse_flatpak(text):
+                    d.close()
+                    self.run_job(lambda lg: act_add(text, lg, name=name_e.get_text().strip() or None),
+                                 after=self.rebuild_rows)
+                    return
                 if not parse_repo(text):
-                    msg.set_label("That isn't a GitHub repository — use owner/repo or a github.com link.")
+                    msg.set_label("That isn't a GitHub repository — use owner/repo or a github.com link "
+                                  "(or flatpak:app.id for a Flatpak app).")
                     return
                 d.close()
                 fmt = FORMATS[fmt_d.get_selected()]

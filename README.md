@@ -210,6 +210,15 @@ The AppImage format needs no password at all.
   and is stored in the settings file with mode 600. `GITHUB_TOKEN` in the environment works too.
 - A running app is never replaced — close it first.
 
+### Flatpak apps (added by hand)
+
+Any installed Flatpak app can sit in the list too — add `flatpak:<app id>` (for example
+`flatpak:gg.gameglass.hub` for GameGlass) with **Add repository…** or `--add`. GitHub isn't
+involved: **Check for updates** asks `flatpak remote-ls --updates`, **Update** runs
+`flatpak update -y --noninteractive <app id>` in the app's own installation (system or user).
+Channel, format and archive don't apply, and the app is installed and uninstalled with Flatpak
+itself. Its icon comes from Flatpak's exported icons.
+
 ## What the buttons do
 
 | Where | Button | Action |
@@ -222,12 +231,13 @@ The AppImage format needs no password at all.
 | | ⋯ › Open on GitHub / Open archive folder | Straight to the releases page / the app's archive folder |
 | | ⋯ › Delete archived files… / Uninstall… | The archive and the install are separate — removing one keeps the other |
 | | ⋯ › Remove the other install… | Removes a copy installed another way (Flatpak, AUR, loose AppImage); yours stays |
+| | ⋯ › Close the app… | Asks a running app to quit (like closing its window), forces it after 10 s. Update on a running app offers *Close and update* |
 | | ⋯ › Hide / Remove from list… | Hide keeps the app's settings; Remove takes it off the list |
 | | ⠿ dots on the left / ⋯ › Move to top · bottom | Your own order — drag a repository where you want it |
 | Actions | Check for updates | Asks GitHub for new releases (and syncs the archive if that's on) |
 | | Update all | Installs every update — all pacman packages in one password prompt |
 | | Sync archive | Downloads missing archive versions, prunes old ones |
-| | Add repository… | `owner/repo` or any github.com link |
+| | Add repository… | `owner/repo`, any github.com link — or `flatpak:app.id` for a Flatpak app |
 | | Settings… | Folders, versions to keep, what to archive, checks, notifications, token, reset order |
 
 The filter at the top shows All · Installed · Updates · Archived · Not installed.
@@ -239,8 +249,8 @@ Every action has a flag, for KDE global shortcuts or a Stream Deck:
 ```bash
 idus-github-updater --check | --list | --sync | --update-all \
                     --install REPO [--tag TAG] [--format pacman|appimage] [--pin] \
-                    --uninstall REPO | --remove-other REPO \
-                    --add OWNER/REPO [--name NAME] | --remove REPO \
+                    --uninstall REPO | --remove-other REPO | --close REPO \
+                    --add OWNER/REPO|flatpak:APP.ID [--name NAME] | --remove REPO \
                     --move REPO top|bottom|up|down|N | --reset-order \
                     [--offline] [--notify]
 ```

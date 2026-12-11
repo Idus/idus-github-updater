@@ -4,6 +4,17 @@ All notable changes to Idus GitHub Updater are documented here. The format is ba
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6] – 2026-12-11
+
+### Added
+- **Flatpak apps as manual entries.** Add `flatpak:<app id>` (e.g. `flatpak:gg.gameglass.hub` for
+  GameGlass) in *Add repository…* or with `--add`. Check asks `flatpak remote-ls --updates`, Update
+  runs `flatpak update -y --noninteractive <app id>` in the app's own installation; Update all
+  includes them. No channel, format or archive for these rows, and the icon comes from Flatpak.
+- **Close the app.** ⋯ › *Close the app…* asks a running app to quit (SIGTERM, like closing its
+  window) and forces it after 10 seconds. Pressing *Update* on a running app now offers
+  *Close and update* instead of failing with "close it first". CLI: `--close REPO`.
+
 ## [1.5.3] – 2026-11-19
 
 ### Added
